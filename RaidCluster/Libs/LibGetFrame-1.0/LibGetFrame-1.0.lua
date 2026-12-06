@@ -411,133 +411,271 @@ function lib.GetProfileData()
 end
 
 -- if frame doesn't have a name, try to use the key from it's parent
-local function recurseGetName(frame)
-  local name = frame.GetName and frame:GetName() or nil
-  if name then
-    return name
+-- No coroutine or recursive sibling/parent walk. Only complete jobs publish.
+local scannerFrame = CreateFrame("Frame")
+scannerFrame:Hide()
+local Scanner = {
+  state = "IDLE", generation = 0, worldEpoch = 0, faults = 0,
+  -- Keep a single native multiple-return call below Lua 5.1 C-stack limits.
+  limits = { depth = maxDepth, nodes = 65536, children = 6000, references = 131072,
+    parentFields = 262144, nameDepth = 50, nameLength = 4096, ops = 128, sliceMS = 1 },
+  stats = { requests = 0, started = 0, completed = 0, aborted = 0, retries = 0,
+    operations = 0, maxSliceMS = 0, slowSlices = 0, maxCallbackMS = 0,
+    callbackErrors = 0, maxNodes = 0, maxReferences = 0 },
+  trace = {}, frame = scannerFrame,
+}
+local function now() return GetTime and GetTime() or 0 end
+local function clock() return debugprofilestop and debugprofilestop() end
+local function elapsed(start) local finish = clock(); return start and finish and math.max(0, finish - start) or 0 end
+local function message(value) return type(value) == "string" and value:sub(1, 200) or type(value) end
+function Scanner:Record(kind, detail)
+  local index = (self.traceIndex or 0) % 32 + 1
+  self.traceIndex = index
+  self.trace[index] = { event = kind, detail = detail, generation = self.generation, at = now() }
+end
+function Scanner:Diagnostics()
+  local out = { revision = "2026.12.05.3", state = self.state, generation = self.generation,
+    worldEpoch = self.worldEpoch, faults = self.faults, lastComplete = self.lastComplete,
+    lastError = self.lastError, pending = self.pending and true or false, superseded = self.superseded }
+  for key, value in pairs(self.stats) do out[key] = value end
+  return out
+end
+function Scanner:Context()
+  local raid = GetNumRaidMembers and GetNumRaidMembers() or 0
+  local party = GetNumPartyMembers and GetNumPartyMembers() or 0
+  local values = { tostring(raid), tostring(party) }
+  if UnitGUID then
+    values[#values + 1] = UnitGUID("player") or ""
+    for i = 1, math.min(raid > 0 and raid or party, 40) do
+      values[#values + 1] = UnitGUID((raid > 0 and "raid" or "party") .. i) or ""
+    end
   end
-  local parent = frame.GetParent and frame:GetParent()
-  if parent then
-    for key, child in pairs(parent) do
-      if child == frame then
-        return (recurseGetName(parent) or "") .. "." .. key
-      end
+  return table.concat(values, ":")
+end
+function Scanner:Request(delay, force)
+  if self.disposed or not self:CheckOwner() then return end
+  self.stats.requests = self.stats.requests + 1
+  local context = self:Context()
+  if force or self.context ~= context then
+    self.context = context; self.faults = 0; self.warned = nil
+    if self.state == "DEGRADED" or self.state == "BACKOFF" then self.state = "IDLE" end
+  end
+  if self.state == "DEGRADED" then return end
+  if self.job or self.state == "COMMITTING" then self.pending = true; return end
+  local due = now() + (delay or 0)
+  if self.state == "IDLE" then self.state = "DEBOUNCING"; self.due = due
+  elseif self.state == "DEBOUNCING" then self.due = math.min(self.due, due) end
+  scannerFrame:Show()
+end
+function Scanner:WorldChanged()
+  if self.disposed then return end
+  self.worldEpoch = self.worldEpoch + 1; self.generation = self.generation + 1
+  self.faults = 0; self.warned = nil; self.pending = nil
+  if self.state == "COMMITTING" then self.pending = true; return end
+  self.job = nil; self.state = "IDLE"; self:Record("world")
+  self:Request(0)
+end
+function Scanner:Begin()
+  self.generation = self.generation + 1
+  self.job = { generation = self.generation, epoch = self.worldEpoch,
+    stack = { { frame = UIParent, depth = 0, phase = "enter" } },
+    visited = {}, names = {}, units = {}, parentIndexes = {}, nodes = 0,
+    references = 1, fields = 0, added = {}, updated = {}, removed = {} }
+  self.state = "SCANNING"; self.due = nil; self.pending = nil
+  self.stats.started = self.stats.started + 1; self:Record("begin")
+end
+function Scanner:Abort(problem)
+  self.stats.aborted = self.stats.aborted + 1
+  self.lastError = message(problem); self.faults = self.faults + 1
+  self:Record("abort", self.lastError)
+  self.job = nil; self.pending = nil
+  if self.faults <= 2 then
+    self.state = "BACKOFF"; self.due = now() + (self.faults == 1 and 1 or 4)
+    self.stats.retries = self.stats.retries + 1
+  else
+    self.state = "DEGRADED"; self.due = nil; scannerFrame:Hide()
+    if not self.warned and DEFAULT_CHAT_FRAME and DEFAULT_CHAT_FRAME.AddMessage then
+      self.warned = true
+      pcall(DEFAULT_CHAT_FRAME.AddMessage, DEFAULT_CHAT_FRAME,
+        "WeakAuras: unit-frame scan paused after repeated errors. Existing valid frames remain available; inspect LibGetFrame scan diagnostics.")
     end
   end
 end
-
---local notAUnitFrameTypeAttribute = {
---  cancelaura = true
---}
-
-local function ScanFrames(depth, frame, ...)
-  coroutine.yield()
-  if not frame then
+function Scanner:Pop(job)
+  job.stack[#job.stack] = nil
+end
+function Scanner:FinishName(job, resolver, name)
+  if name then
+    for i = #resolver.keys, 1, -1 do
+      name = name .. "." .. resolver.keys[i]
+      if #name > self.limits.nameLength then error("LGF name length capacity") end
+    end
+    job.names[resolver.frame] = name; job.units[resolver.frame] = resolver.unit
+  end
+  job.resolver = nil; self:Pop(job)
+end
+function Scanner:NameStep(job)
+  local r = job.resolver; local frame = r.current
+  if not r.parent then
+    if r.seen[frame] or r.depth >= self.limits.nameDepth then error("LGF parent cycle/depth") end
+    r.seen[frame] = true; r.depth = r.depth + 1
+    local name = frame.GetName and frame:GetName()
+    if name then
+      if type(name) ~= "string" or #name > self.limits.nameLength then error("LGF invalid frame name") end
+      self:FinishName(job, r, name); return
+    end
+    local parent = frame.GetParent and frame:GetParent()
+    if not parent then self:FinishName(job, r); return end
+    r.parent = parent
+  end
+  local parent = r.parent
+  local index = job.parentIndexes[parent]
+  if not index then index = { byChild = {} }; job.parentIndexes[parent] = index end
+  if not index.complete then
+    local key, child = next(parent, index.cursor)
+    index.cursor = key
+    if key == nil then index.complete = true
+    else
+      job.fields = job.fields + 1
+      if job.fields > self.limits.parentFields then error("LGF parent fields capacity") end
+      if (type(key) == "string" or type(key) == "number") and
+        (type(child) == "table" or type(child) == "userdata") and index.byChild[child] == nil then
+        index.byChild[child] = key
+      end
+    end
     return
   end
-  if depth < maxDepth then
-    local frameType = frame:GetObjectType()
-    if frameType == "Frame" or frameType == "Button" then
-      ScanFrames(depth + 1, frame:GetChildren())
-    end
-    if frameType == "Button" then
-      --local typeAttribute = frame:GetAttribute("type")
-      --if not notAUnitFrameTypeAttribute[typeAttribute] then
-        local unit = SecureButton_GetUnit(frame)
-        if unit and frame:IsVisible() then
-          local name = recurseGetName(frame)
-          if name then
-            FrameToFrameName:Add(frame, name)
-            FrameToUnit:Add(frame, unit)
-          end
-        end
-      --end
-    end
-  end
-  ScanFrames(depth, ...)
+  local key = index.byChild[frame]
+  if key == nil then self:FinishName(job, r); return end
+  -- A Lua parent key may have changed while this job was sliced.
+  if parent[key] ~= frame then error("LGF parent field changed") end
+  r.keys[#r.keys + 1] = tostring(key); r.current = parent; r.parent = nil
 end
-
-local status = "ready"
-local co
-local coroutineFrame = CreateFrame("Frame")
-coroutineFrame:Hide()
-
-local function doScanForUnitFrames()
-  if not coroutineFrame:IsShown() then
-    status = "scanning"
-    co = coroutine.create(ScanFrames)
-    coroutineFrame:Show()
-  end
-end
-
-coroutineFrame:SetScript("OnUpdate", function()
-  local start = debugprofilestop()
-  -- Limit to 5ms per frame
-  StartProfiling("scan frames")
-  while debugprofilestop() - start < 5 and coroutine.status(co) ~= "dead" do
-    coroutine.resume(co, 0, UIParent)
-  end
-  StopProfiling("scan frames")
-  if coroutine.status(co) == "dead" then
-    StartProfiling("callbacks")
-    FrameToFrameName:WriteCache()
-    FrameToUnit:CalcRemoved()
-    FrameToUnit:WriteCache()
-    StartProfiling("callback GETFRAME_REFRESH")
-    callbacks:Fire("GETFRAME_REFRESH")
-    StopProfiling("callback GETFRAME_REFRESH")
-    -- FrameToUnit
-    if next(FrameToUnit.added) then
-      StartProfiling("callback FRAME_UNIT_ADDED")
-      for frame in pairs(FrameToUnit.added) do
-        callbacks:Fire("FRAME_UNIT_ADDED", frame, FrameToUnit.data[frame])
-      end
-      StopProfiling("callback FRAME_UNIT_ADDED")
+function Scanner:ScanStep(job)
+  if job.resolver then self:NameStep(job); return end
+  local cursor = job.stack[#job.stack]
+  if not cursor then self.state = "DIFFING"; job.diffPhase = "new"; return end
+  local frame = cursor.frame
+  if cursor.phase == "enter" then
+    if not frame or cursor.depth >= self.limits.depth or job.visited[frame] then self:Pop(job); return end
+    job.visited[frame] = true; job.nodes = job.nodes + 1
+    if job.nodes > self.limits.nodes then error("LGF node capacity") end
+    self.stats.maxNodes = math.max(self.stats.maxNodes, job.nodes)
+    if (frame.IsForbidden and frame:IsForbidden()) or (frame.CanBeAccessedInContext and not frame:CanBeAccessedInContext()) then self:Pop(job); return end
+    cursor.kind = frame:GetObjectType(); cursor.phase = "leave"
+    if cursor.kind == "Frame" or cursor.kind == "Button" then
+      local count = frame.GetNumChildren and frame:GetNumChildren()
+      if count and count > self.limits.children then error("LGF child capacity") end
+      local children = { frame:GetChildren() }
+      if #children > self.limits.children then error("LGF child capacity") end
+      job.references = job.references + #children
+      if job.references > self.limits.references then error("LGF reference capacity") end
+      self.stats.maxReferences = math.max(self.stats.maxReferences, job.references)
+      cursor.children = children; cursor.count = #children; cursor.index = 1; cursor.phase = "children"
     end
-    if next(FrameToUnit.updated) then
-      StartProfiling("callback FRAME_UNIT_UPDATE")
-      for frame, previousUnit in pairs(FrameToUnit.updated) do
-        callbacks:Fire("FRAME_UNIT_UPDATE", frame, FrameToUnit.data[frame], previousUnit)
-      end
-      StopProfiling("callback FRAME_UNIT_UPDATE")
-    end
-    if next(FrameToUnit.removed) then
-      StartProfiling("callback FRAME_UNIT_REMOVED")
-      for frame, unit in pairs(FrameToUnit.removed) do
-        callbacks:Fire("FRAME_UNIT_REMOVED", frame, unit)
-      end
-      StopProfiling("callback FRAME_UNIT_REMOVED")
-    end
-    coroutineFrame:Hide()
-    FrameToFrameName:Reset()
-    FrameToUnit:Reset()
-    StopProfiling("callbacks")
-    if status == "scan_queued" then
-      doScanForUnitFrames("queued")
+  elseif cursor.phase == "children" then
+    if cursor.index <= cursor.count then
+      local child = cursor.children[cursor.index]
+      cursor.children[cursor.index] = nil; cursor.index = cursor.index + 1
+      if child then job.stack[#job.stack + 1] = { frame = child, depth = cursor.depth + 1, phase = "enter" } end
     else
-      status = "ready"
+      job.references = job.references - cursor.count
+      cursor.children = nil; cursor.phase = "leave"
     end
+  else
+    if cursor.kind == "Button" then
+      local unit = SecureButton_GetUnit(frame)
+      if unit and frame:IsVisible() then
+        job.resolver = { frame = frame, current = frame, unit = unit, seen = {}, keys = {}, depth = 0 }
+        return
+      end
+    end
+    self:Pop(job)
   end
+end
+function Scanner:DiffStep(job)
+  if job.diffPhase == "new" then
+    local frame, unit = next(job.units, job.diffCursor); job.diffCursor = frame
+    if frame then
+      local previous = FrameToUnit.data[frame]
+      if previous == nil then job.added[#job.added + 1] = { frame, unit }
+      elseif previous ~= unit then job.updated[#job.updated + 1] = { frame, unit, previous } end
+    else job.diffPhase = "old"; job.diffCursor = nil end
+  else
+    local frame, unit = next(FrameToUnit.data, job.diffCursor); job.diffCursor = frame
+    if frame then
+      if job.units[frame] == nil then job.removed[#job.removed + 1] = { frame, unit } end
+    else self:Commit(job) end
+  end
+end
+function Scanner:Commit(job)
+  if self.job ~= job or job.generation ~= self.generation or job.epoch ~= self.worldEpoch then return end
+  self.state = "COMMITTING"
+  FrameToFrameName.data = job.names; FrameToUnit.data = job.units
+  self.lastComplete = now(); self.stats.completed = self.stats.completed + 1
+  self.faults = 0; self.lastError = nil
+  local started = clock()
+  local function fire(event, ...)
+    local ok = pcall(callbacks.Fire, callbacks, event, ...)
+    if not ok then self.stats.callbackErrors = self.stats.callbackErrors + 1 end
+  end
+  fire("GETFRAME_REFRESH")
+  for _, row in ipairs(job.added) do fire("FRAME_UNIT_ADDED", row[1], row[2]) end
+  for _, row in ipairs(job.updated) do fire("FRAME_UNIT_UPDATE", row[1], row[2], row[3]) end
+  for _, row in ipairs(job.removed) do fire("FRAME_UNIT_REMOVED", row[1], row[2]) end
+  local callbackMS = elapsed(started)
+  self.sliceCallbackMS = (self.sliceCallbackMS or 0) + callbackMS
+  self.stats.maxCallbackMS = math.max(self.stats.maxCallbackMS, callbackMS)
+  self:Record("complete", job.nodes)
+  self.job = nil
+  if self.disposed then self.state = "DISPOSED"; scannerFrame:Hide(); return end
+  local pending = self.pending; self.pending = nil; self.state = "IDLE"; scannerFrame:Hide()
+  if pending then self:Request(0.1) end
+end
+function Scanner:Step()
+  if self.disposed or not self:CheckOwner() then return end
+  if not self.job then
+    if self.state ~= "DEBOUNCING" and self.state ~= "BACKOFF" then scannerFrame:Hide(); return end
+    if now() < self.due then return end
+    self:Begin()
+  end
+  local job = self.job; local started = clock(); local ops = 0
+  while self.job == job and ops < self.limits.ops do
+    if ops > 0 and started and elapsed(started) >= self.limits.sliceMS then break end
+    if job.generation ~= self.generation or job.epoch ~= self.worldEpoch then return end
+    ops = ops + 1
+    self.stats.operations = self.stats.operations + 1
+    if self.state == "SCANNING" then self:ScanStep(job)
+    elseif self.state == "DIFFING" then self:DiffStep(job)
+    else break end
+  end
+end
+function Scanner:Dispose()
+  self.disposed = true; self.job = nil; self.pending = nil; self.state = "DISPOSED"
+  scannerFrame:SetScript("OnUpdate", nil); scannerFrame:Hide()
+  if self.listener and self.listener.UnregisterAllEvents then self.listener:UnregisterAllEvents() end
+end
+function Scanner:CheckOwner()
+  local selected, minor = LibStub:GetLibrary(MAJOR_VERSION, true)
+  if selected == lib and minor == MINOR_VERSION then return true end
+  self.superseded = minor or "missing"; self:Record("superseded", self.superseded)
+  self:Dispose()
+  if DEFAULT_CHAT_FRAME and DEFAULT_CHAT_FRAME.AddMessage then
+    pcall(DEFAULT_CHAT_FRAME.AddMessage, DEFAULT_CHAT_FRAME,
+      "WeakAuras: LibGetFrame scan fix superseded by another library. Check the selected implementation before raid testing.")
+  end
+  return false
+end
+scannerFrame:SetScript("OnUpdate", function()
+  local started = clock(); Scanner.sliceCallbackMS = 0
+  local ok, problem = pcall(Scanner.Step, Scanner)
+  local spent = math.max(0, elapsed(started) - Scanner.sliceCallbackMS)
+  Scanner.stats.maxSliceMS = math.max(Scanner.stats.maxSliceMS, spent)
+  if spent > 2 then Scanner.stats.slowSlices = Scanner.stats.slowSlices + 1 end
+  if not ok then Scanner:Abort(problem) end
 end)
-
-local function ScanForUnitFrames(noDelay)
-  if status == "ready" then
-    if noDelay then
-      doScanForUnitFrames()
-    else
-      status = "scan_delay"
-      C_Timer.After(1, function()
-        doScanForUnitFrames()
-      end)
-    end
-  elseif status == "scanning" then
-    status = "scan_queued"
-  end
-end
-
-function lib.ScanForUnitFrames()
-  ScanForUnitFrames(true)
-end
+local function ScanForUnitFrames(noDelay) Scanner:Request(noDelay and 0 or 1) end
+function lib.ScanForUnitFrames() Scanner:Request(0, true) end
 
 local function isFrameFiltered(name, ignoredFrames)
   for _, filter in pairs(ignoredFrames) do
@@ -642,6 +780,7 @@ local unitPetState = {} -- track if unit's pet exists
 
 local saveGetUnitFrame
 local function fixGetUnitFrameIntegrity()
+  if not Scanner:CheckOwner() then return end
   lib.GetUnitFrame = saveGetUnitFrame
   lib.GetFrame = saveGetUnitFrame
   if WeakAuras and WeakAuras.GetUnitFrame then
@@ -652,6 +791,7 @@ end
 local GetFramesCacheListener
 local function Init(noDelay)
   GetFramesCacheListener = CreateFrame("Frame")
+  Scanner.listener = GetFramesCacheListener
   GetFramesCacheListener:RegisterEvent("PLAYER_REGEN_DISABLED")
   GetFramesCacheListener:RegisterEvent("PLAYER_REGEN_ENABLED")
   GetFramesCacheListener:RegisterEvent("PLAYER_ENTERING_WORLD")
@@ -660,6 +800,7 @@ local function Init(noDelay)
   GetFramesCacheListener:RegisterEvent("UNIT_PET")
   GetFramesCacheListener:RegisterEvent("INSTANCE_ENCOUNTER_ENGAGE_UNIT")
   GetFramesCacheListener:SetScript("OnEvent", function(self, event, unit, ...)
+    if event == "PLAYER_ENTERING_WORLD" then Scanner:WorldChanged() end
     fixGetUnitFrameIntegrity()
     if event == "RAID_ROSTER_UPDATE" or event == "PARTY_MEMBERS_CHANGED" then
       wipe(unitPetState)
@@ -769,7 +910,24 @@ function lib.GetUnitFrame(target, opt)
   end
 end
 saveGetUnitFrame = lib.GetUnitFrame
-lib.GetFrame = lib.GetUnitFrame -- compatibility
+lib.GetFrame = lib.GetUnitFrame
+-- A retained LibStub table/marker alone is not proof of the selected implementation.
+do
+  local expected = lib.GetUnitFrame
+  local expectedWorker = scannerFrame:GetScript("OnUpdate")
+  lib.MortoizeScanFix = {
+    revision = "2026.12.05.3", upstreamMinor = MINOR_VERSION,
+    GetDiagnostics = function() return Scanner:Diagnostics() end,
+    IsCurrent = function()
+      local selected, minor = LibStub:GetLibrary(MAJOR_VERSION, true)
+      return selected == lib and minor == MINOR_VERSION and lib.GetUnitFrame == expected
+        and lib.GetFrame == expected and scannerFrame:GetScript("OnUpdate") == expectedWorker
+        and not Scanner.disposed
+    end,
+    Dispose = function() Scanner:Dispose() end,
+  }
+end
+ -- compatibility
 
 -- nameplates
 function lib.GetUnitNameplate(unit)
